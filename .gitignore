@@ -1,0 +1,25 @@
+# Data bundle contents (see bundle.py) -- no trailing slash, so symlinks are ignored too
+Data
+Res
+logs
+plots
+BUNDLE_MANIFEST.json
+*.zip
+
+# Large outputs and checkpoints
+*.png
+*.pdf
+*.pkl
+*.rds
+*.csv
+*.parquet
+*.h5
+*.npy
+*.npz
+
+# Python & OS clutter
+__pycache__/
+*.py[cod]
+.ipynb_checkpoints/
+.pytest_cache/
+.DS_Store

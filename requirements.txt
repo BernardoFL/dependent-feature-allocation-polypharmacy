@@ -1,0 +1,19 @@
+# Versions used to produce the results in the paper (Python 3.13).
+jax==0.6.0
+jaxlib==0.6.0
+numpyro==0.19.0
+numpy==2.3.1
+scipy==1.16.1
+pandas==2.3.1
+scikit-learn==1.7.1
+matplotlib==3.10.0
+seaborn==0.13.2
+networkx==3.4.2
+tqdm==4.67.1
+# presort.py (patient ordering) only
+torch==2.7.1
+# combine_shard_results.py (optional sharded fit) only
+POT==0.9.5
+# tests and notebooks
+pytest==8.4.1
+jupyter==1.1.1
