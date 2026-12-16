@@ -55,7 +55,7 @@ handling and the PC-prior tables for λ are in [precompute.py](precompute.py)
 The default is a single fit to all N = 6,491 patients:
 
 ```bash
-python run_model.py --model bym --prior bym2 --sampler nuts --max_tree_depth 8
+python run_model.py      # NUTS, max tree depth 8, 10,000 warmup, 5,000 draws x 4 chains
 ```
 
 The reported draws come from warm-started continuations of that fit (NUTS,

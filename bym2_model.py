@@ -1,7 +1,6 @@
 """
-Scaled BYM2 priors for the row (patient) and column (condition) effects,
-replacing the unscaled tau_s/tau_u ICAR and the ad hoc rho/xi delta
-correlation prior in run_model.py::bym_model. See bym2_spec.md.
+The BYM2 feature allocation model: scaled BYM2 priors for the row (patient)
+and column (condition) effects plus a low-rank interaction. See bym2_spec.md.
 
 Graph precomputation (scaling, disconnected-component handling, PC-prior
 tabulation) lives in precompute.py; this module only builds the NumPyro
@@ -169,9 +168,7 @@ def bym2_static_model(graph_I: GraphData, graph_F: GraphData, y, sd_U=1.0, sd_al
 
     phi, delta are BYM2 mixtures over the patient graph G_I and condition
     graph G_F respectively (spec section 3 / 5.6). eta, theta are a K-factor
-    low-rank patient-condition interaction (see bym2_interaction). The
-    likelihood line is copied verbatim from run_model.py::bym_model -
-    unchanged per spec section 8.
+    low-rank patient-condition interaction (see bym2_interaction).
 
     global_prior_scale = 1/M fits one of M consensus Monte Carlo shards: the
     prior of the global parameters theta_0 = (mu, sd_phi, lambda_phi, delta

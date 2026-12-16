@@ -1,11 +1,11 @@
 #!/usr/bin/env python
 """
-KNN graph size sweep experiment for the BYM model.
+KNN graph size sweep experiment for the BYM2 model (Supplement, Section S.2).
 
 Uses simulated data (manageable size) to study how the number of neighbors k
 in the patient k-NN graph -- from a minimally sparse graph (k=1) to the fully
 connected graph (k = I-1) -- affects:
-  - recovery of the structured/unstructured precision parameters (tau_s, tau_u)
+  - the BYM2 mixing weights lambda_phi, lambda_delta
   - recovery of the patient field phi and the combined latent field Lambda
   - held-out predictive performance (log-loss / recall on the positive class,
     since y is sparse and overall accuracy is dominated by the majority-0 class)
@@ -28,10 +28,12 @@ Usage
     python knn_k_sweep_experiment.py --n_patients 50 --n_conditions 12 --reps 5
     python knn_k_sweep_experiment.py --k_true_frac 0.8 --results_dir Res/knn_k_sweep/dense_truth --plot_path plots/knn_k_sweep_dense_truth.pdf
 
-With --model bym2, --sweep_graph chooses which graph is swept (patient G_I or
-condition G_F); the other is held at its default. --k_F_true draws delta_true
-from a GMRF on a true condition graph, so the G_F sweep has a correct answer:
-    python knn_k_sweep_experiment.py --model bym2 --sweep_graph condition --n_conditions 43 --k_F_true 5
+--sweep_graph chooses which graph is swept (patient G_I or condition G_F);
+the other is held at its default. --k_F_true draws delta_true from a GMRF on
+a true condition graph, so the G_F sweep has a correct answer:
+    python knn_k_sweep_experiment.py --sweep_graph condition --n_conditions 43 --k_F_true 5
+
+The runs in the supplement are scripts/run_knn_sweeps.sh.
 """
 
 import os
@@ -138,48 +140,8 @@ def generate_ground_truth(key, I, C, k_true, tau_s_true, tau_u_true,
 
 
 # --------------------------------------------------------------------------
-# Model (mirrors run_model.py::bym_model, with held-out masking added)
-# --------------------------------------------------------------------------
-
-def bym_model(L_pat, y, obs_mask):
-    I, C = y.shape
-
-    tau_s = numpyro.sample("tau_s", dist.HalfCauchy(2.0))
-    tau_u = numpyro.sample("tau_u", dist.HalfCauchy(2.0))
-
-    sigma_delta = numpyro.sample("sigma_delta", dist.HalfNormal(1.0))
-    rho = numpyro.sample("rho", dist.Uniform(-1.0, 1.0))
-    xi = numpyro.sample("xi", dist.Normal(0.0, jnp.sqrt(0.01)).expand([C]))
-
-    outer_xi = jnp.outer(xi, xi)
-    R_raw = rho * outer_xi
-    R_raw = R_raw.at[jnp.diag_indices(C)].set(1.0)
-    R_raw = jnp.clip(R_raw, -1.0, 1.0)
-    R = 0.5 * (R_raw + R_raw.T)
-    R = R.at[jnp.diag_indices(C)].set(1.0)
-    delta_cov = (sigma_delta ** 2) * R + 1e-4 * jnp.eye(C)
-    delta = numpyro.sample("delta", dist.MultivariateNormal(jnp.zeros(C), delta_cov))
-
-    # phi ~ N(0, (tau_s*L_pat + tau_u*I)^-1), specified directly as a single proper GMRF.
-    # (A `phi ~ Normal(0,1)` "base" sample plus additive structured/unstructured energy
-    # factors -- as in run_model.py::bym_model -- silently injects an extra +1 identity
-    # term into the precision, since the base sample's own log-density doesn't vanish.
-    # That phantom precision swamps tau_s/tau_u whenever they're small, which is exactly
-    # what made the graph (and thus k) appear not to matter.)
-    precision = tau_s * L_pat + (tau_u + 1e-6) * jnp.eye(I)
-    phi = numpyro.sample("phi", dist.MultivariateNormal(jnp.zeros(I), precision_matrix=precision))
-
-    Lambda = numpyro.deterministic("Lambda", phi[:, None] + delta[None, :])
-
-    with handlers.mask(mask=obs_mask):
-        numpyro.sample("obs", dist.Bernoulli(logits=Lambda), obs=y)
-
-
-# --------------------------------------------------------------------------
-# BYM2 variant: same generative ground truth (still simulated from the tau_s/
-# tau_u/L_pat model above -- only the *inference* model changes below), but
-# phi and delta are fit as scaled-BYM2 mixtures (bym2_spec.md / bym2_model.py).
-# Ground truth generation is untouched per spec section 8.
+# Inference model: the ground truth is simulated from the tau_s/tau_u GMRF
+# above, while phi and delta are fit as scaled-BYM2 mixtures (bym2_model.py).
 # --------------------------------------------------------------------------
 
 def condition_locations(key, C):
@@ -195,9 +157,8 @@ def build_condition_graph(locations, k_condition):
 
 
 def bym2_model_masked(graph_I, graph_F, y, obs_mask, K=5):
-    """Mirrors bym2_model.py::bym2_static_model, with held-out masking added
-    (same reason the local `bym_model` above isn't just run_model.py's, which
-    has no masking support). Ground-truth data has no true interaction term
+    """Mirrors bym2_model.py::bym2_static_model, with held-out masking added.
+    Ground-truth data has no true interaction term
     (generate_ground_truth still uses the legacy phi+delta-only generator,
     unchanged per spec section 8), so this is also a check that adding the
     interaction term doesn't hurt phi/delta recovery when it isn't needed."""
@@ -346,68 +307,6 @@ def add_reference_metrics(rows, k_ref):
 
 
 # --------------------------------------------------------------------------
-# Single (rep, k) fit + evaluation
-# --------------------------------------------------------------------------
-
-def fit_and_evaluate(key, truth, k_infer, num_warmup, num_samples):
-    I, C = truth['y'].shape
-    L_pat, W = build_laplacian(truth['locations'], k_infer)
-    n_edges = int(W.sum() / 2)
-    avg_degree = float(W.sum(axis=1).mean())
-
-    L_pat_j = jnp.array(L_pat)
-    y_j = jnp.array(truth['y'])
-    mask_j = jnp.array(truth['obs_mask'])
-
-    kernel = NUTS(bym_model)
-    mcmc = MCMC(kernel, num_warmup=num_warmup, num_samples=num_samples,
-                num_chains=1, progress_bar=False)
-
-    t0 = time.time()
-    mcmc.run(key, L_pat_j, y_j, mask_j)
-    runtime = time.time() - t0
-
-    samples = mcmc.get_samples()
-    n_divergences = int(np.sum(np.array(mcmc.get_extra_fields().get('diverging', jnp.array([0])))))
-
-    phi_post = np.array(samples['phi']).mean(axis=0)
-    tau_s_post = float(np.array(samples['tau_s']).mean())
-    tau_u_post = float(np.array(samples['tau_u']).mean())
-    Lambda_post = np.array(samples['Lambda']).mean(axis=0)
-
-    phi_corr = float(np.corrcoef(truth['phi_true'], phi_post)[0, 1])
-    phi_rmse = float(np.sqrt(np.mean((truth['phi_true'] - phi_post) ** 2)))
-    lambda_rmse = float(np.sqrt(np.mean((truth['Lambda_true'] - Lambda_post) ** 2)))
-
-    held = ~truth['obs_mask']
-    if held.sum() > 0:
-        p_pred = 1.0 / (1.0 + np.exp(-Lambda_post[held]))
-        y_held = truth['y'][held]
-        eps = 1e-6
-        p_clip = np.clip(p_pred, eps, 1 - eps)
-        heldout_logloss = float(-np.mean(y_held * np.log(p_clip) + (1 - y_held) * np.log(1 - p_clip)))
-        # Overall accuracy is uninformative here: y is very sparse (mostly 0s), so predicting
-        # all-0 already scores high. Track recall on the positive class instead -- of the
-        # held-out entries that are actually 1, what fraction did the model correctly flag as 1.
-        y_pred = (p_pred >= 0.5).astype(float)
-        n_held_pos = int(y_held.sum())
-        heldout_pos_recall = float((y_pred[y_held == 1] == 1).mean()) if n_held_pos > 0 else np.nan
-    else:
-        heldout_logloss, heldout_pos_recall, n_held_pos = np.nan, np.nan, 0
-
-    return dict(
-        k=k_infer, n_edges=n_edges, avg_degree=avg_degree,
-        I=I, C=C, k_true=truth['k_true'],
-        tau_s_est=tau_s_post, tau_u_est=tau_u_post,
-        tau_s_true=truth['tau_s_true'], tau_u_true=truth['tau_u_true'],
-        tau_s_abs_err=abs(tau_s_post - truth['tau_s_true']),
-        phi_corr=phi_corr, phi_rmse=phi_rmse, lambda_rmse=lambda_rmse,
-        heldout_logloss=heldout_logloss, heldout_pos_recall=heldout_pos_recall, n_held_pos=n_held_pos,
-        runtime_sec=runtime, n_divergences=n_divergences,
-    )
-
-
-# --------------------------------------------------------------------------
 # Sweep driver
 # --------------------------------------------------------------------------
 
@@ -423,7 +322,7 @@ def run_sweep(args):
     # bym2 fits use num_chains=4 (see fit_and_evaluate_bym2) for r_hat diagnostics;
     # without enough host devices those chains run sequentially instead of in
     # parallel, inflating wall-clock ~4x for no benefit.
-    numpyro.set_host_device_count(4 if args.model == 'bym2' else 1)
+    numpyro.set_host_device_count(4)
     I, C = args.n_patients, args.n_conditions
     k_true = round(args.k_true_frac * (I - 1)) if args.k_true_frac is not None else args.k_true
     k_true = int(np.clip(k_true, 1, I - 1))
@@ -431,15 +330,11 @@ def run_sweep(args):
     k_patient_default = int(np.clip(args.k_patient_default or k_true, 1, I - 1))
     k_condition_default = int(np.clip(args.k_condition_default, 1, C - 1))
     sweep_condition = args.sweep_graph == 'condition'
-    if sweep_condition and args.model != 'bym2':
-        raise ValueError("--sweep_graph condition requires --model bym2 (bym has no condition graph)")
     if sweep_condition:
         ks = sorted(set(k_grid(C, args.n_k)) | {k_condition_default})
         k_ref = k_condition_default
     else:
-        ks = k_grid(I, args.n_k)
-        if args.model == 'bym2':
-            ks = sorted(set(ks) | {k_patient_default})
+        ks = sorted(set(k_grid(I, args.n_k)) | {k_patient_default})
         k_ref = k_patient_default
     log.info(f"I={I} patients, C={C} conditions, reps={args.reps}, k_true={k_true}, "
              f"k_F_true={args.k_F_true}, sweeping {args.sweep_graph} graph, k grid: {ks}")
@@ -459,58 +354,40 @@ def run_sweep(args):
     )
     log.info("Generated a single fixed ground-truth dataset; reusing it for every (rep, k) fit.")
 
-    cond_locs = None
-    if args.model == 'bym2':
-        key, k_cond = random.split(key)
-        cond_locs = truth['cond_locations'] if truth['cond_locations'] is not None else condition_locations(k_cond, C)
-        if sweep_condition and args.k_F_true is None:
-            log.warning("Sweeping the condition graph without --k_F_true: delta_true does not come "
-                        "from any condition graph, so no k_F is 'correct'.")
+    key, k_cond = random.split(key)
+    cond_locs = truth['cond_locations'] if truth['cond_locations'] is not None else condition_locations(k_cond, C)
+    if sweep_condition and args.k_F_true is None:
+        log.warning("Sweeping the condition graph without --k_F_true: delta_true does not come "
+                    "from any condition graph, so no k_F is 'correct'.")
 
     rows = []
     for rep in range(args.reps):
         for k_val in ks:
             key, subkey = random.split(key)
-            log.info(f"rep {rep+1}/{args.reps}, {args.sweep_graph} k={k_val} ({args.model}) ...")
-            if args.model == 'bym2':
-                k_I, k_F = (k_patient_default, k_val) if sweep_condition else (k_val, k_condition_default)
-                W_F = build_condition_graph(cond_locs, k_F)
-                result = fit_and_evaluate_bym2(subkey, truth, W_F, k_I, args.num_warmup, args.num_samples,
-                                                sampler=args.sampler, hmc_num_steps=args.hmc_num_steps,
-                                                interaction_k=args.interaction_k, k_F=k_F)
-                result['rep'] = rep
-                result['sweep_graph'] = args.sweep_graph
-                result['k_swept'] = k_val
-                rows.append(result)
-                log.info(
-                    f"  -> lambda_phi_est={result['lambda_phi_est']:.3f}, "
-                    f"lambda_delta_est={result['lambda_delta_est']:.3f}, "
-                    f"phi_corr={result['phi_corr']:.3f}, delta_corr={result['delta_corr']:.3f}, "
-                    f"prev_rmse={result['prev_rmse']:.3f}, heldout_logloss={result['heldout_logloss']:.3f}, "
-                    f"max_rhat={result['max_rhat']:.3f}, "
-                    f"runtime={result['runtime_sec']:.1f}s, divergences={result['n_divergences']}"
-                )
-            else:
-                result = fit_and_evaluate(subkey, truth, k_val, args.num_warmup, args.num_samples)
-                result['rep'] = rep
-                rows.append(result)
-                log.info(
-                    f"  -> tau_s_est={result['tau_s_est']:.2f} (true {result['tau_s_true']:.2f}), "
-                    f"phi_corr={result['phi_corr']:.3f}, heldout_logloss={result['heldout_logloss']:.3f}, "
-                    f"runtime={result['runtime_sec']:.1f}s, divergences={result['n_divergences']}"
-                )
+            log.info(f"rep {rep+1}/{args.reps}, {args.sweep_graph} k={k_val} ...")
+            k_I, k_F = (k_patient_default, k_val) if sweep_condition else (k_val, k_condition_default)
+            W_F = build_condition_graph(cond_locs, k_F)
+            result = fit_and_evaluate_bym2(subkey, truth, W_F, k_I, args.num_warmup, args.num_samples,
+                                            sampler=args.sampler, hmc_num_steps=args.hmc_num_steps,
+                                            interaction_k=args.interaction_k, k_F=k_F)
+            result['rep'] = rep
+            result['sweep_graph'] = args.sweep_graph
+            result['k_swept'] = k_val
+            rows.append(result)
+            log.info(
+                f"  -> lambda_phi_est={result['lambda_phi_est']:.3f}, "
+                f"lambda_delta_est={result['lambda_delta_est']:.3f}, "
+                f"phi_corr={result['phi_corr']:.3f}, delta_corr={result['delta_corr']:.3f}, "
+                f"prev_rmse={result['prev_rmse']:.3f}, heldout_logloss={result['heldout_logloss']:.3f}, "
+                f"max_rhat={result['max_rhat']:.3f}, "
+                f"runtime={result['runtime_sec']:.1f}s, divergences={result['n_divergences']}"
+            )
 
-    if args.model == 'bym2':
-        rows = add_reference_metrics(rows, k_ref)
+    rows = add_reference_metrics(rows, k_ref)
     df = pd.DataFrame(rows)
-    df['model'] = args.model
+    df['model'] = 'bym2'
     os.makedirs(args.results_dir, exist_ok=True)
-    if args.model == 'bym':
-        csv_name = "knn_k_sweep_results.csv"
-    elif sweep_condition:
-        csv_name = "knn_k_sweep_results_bym2_condition.csv"
-    else:
-        csv_name = "knn_k_sweep_results_bym2.csv"
+    csv_name = "knn_k_sweep_results_bym2_condition.csv" if sweep_condition else "knn_k_sweep_results_bym2.csv"
     csv_path = os.path.join(args.results_dir, csv_name)
     df.to_csv(csv_path, index=False)
     log.info(f"Saved raw results to {csv_path}")
@@ -520,34 +397,6 @@ def run_sweep(args):
 # --------------------------------------------------------------------------
 # Plotting
 # --------------------------------------------------------------------------
-
-def make_plots(df, I, out_path):
-    metrics = [
-        ("phi_corr", "corr(phi_true, phi_hat)"),
-        ("lambda_rmse", "RMSE(Lambda_true, Lambda_hat)"),
-        ("heldout_logloss", "Held-out log-loss"),
-        ("tau_s_abs_err", "|tau_s_hat - tau_s_true|"),
-        ("runtime_sec", "MCMC runtime (s)"),
-        ("n_divergences", "# divergent transitions"),
-    ]
-    metric_cols = [c for c, _ in metrics]
-    agg = df.groupby("k")[metric_cols].agg(["mean", "std"])
-
-    fig, axes = plt.subplots(2, 3, figsize=(15, 8))
-    for ax, (col, label) in zip(axes.flat, metrics):
-        m = agg[col]["mean"]
-        s = agg[col]["std"].fillna(0.0)
-        ax.errorbar(m.index, m.values, yerr=s.values, marker='o', capsize=3)
-        ax.set_xscale('log')
-        ax.set_xlabel("k (neighbors)")
-        ax.set_ylabel(label)
-        ax.axvline(I - 1, color='gray', linestyle='--', alpha=0.5, label='full graph')
-        ax.legend(fontsize=8)
-    fig.suptitle(f"BYM model sensitivity to k-NN graph size (I={I} simulated patients)")
-    plt.tight_layout()
-    plt.savefig(out_path, dpi=200, bbox_inches='tight')
-    log.info(f"Saved summary plot to {out_path}")
-
 
 def make_plots_bym2(df, n_nodes, out_path, graph_label="patient"):
     """
@@ -602,11 +451,7 @@ def make_plots_bym2(df, n_nodes, out_path, graph_label="patient"):
 # --------------------------------------------------------------------------
 
 def main():
-    parser = argparse.ArgumentParser(description="Sweep k-NN graph size for the BYM model on simulated data.")
-    parser.add_argument('--model', default='bym', type=str, choices=['bym', 'bym2'],
-                        help='Inference model to sweep: bym (legacy tau_s/tau_u, default, unchanged) '
-                             'or bym2 (scaled ICAR + PC-prior mixing weight, bym2_spec.md). '
-                             'Ground-truth data generation is identical either way.')
+    parser = argparse.ArgumentParser(description="Sweep k-NN graph size for the BYM2 model on simulated data.")
     parser.add_argument('--n_patients', default=50, type=int)
     parser.add_argument('--n_conditions', default=12, type=int)
     parser.add_argument('--n_k', default=10, type=int, help='Number of k values in the log-spaced sweep grid.')
@@ -623,18 +468,16 @@ def main():
     parser.add_argument('--num_warmup', default=800, type=int)
     parser.add_argument('--num_samples', default=500, type=int)
     parser.add_argument('--sampler', default='nuts', type=str, choices=['nuts', 'hmc'],
-                        help='MCMC kernel for --model bym2 only (--model bym is always NUTS, '
-                             'unchanged). hmc = fixed short-trajectory HMC, mirroring '
-                             'run_model.py::run_bym2_inference.')
+                        help='hmc = fixed short-trajectory HMC, mirroring run_model.py --sampler hmc.')
     parser.add_argument('--hmc_num_steps', default=8, type=int,
                         help='Fixed number of leapfrog steps per iteration when --sampler hmc.')
     parser.add_argument('--interaction_k', default=5, type=int,
-                        help='--model bym2 only: number of latent factors K in the low-rank '
+                        help='Number of latent factors K in the low-rank '
                              'eta_i\' theta_c interaction term (bym2_model.py::bym2_interaction). '
                              'Set to 0 to disable it. Ground truth has no true interaction '
                              '(spec section 8), so this checks it does not hurt recovery.')
     parser.add_argument('--sweep_graph', default='patient', type=str, choices=['patient', 'condition'],
-                        help='--model bym2 only: which k-NN graph to sweep. The other graph is held '
+                        help='Which k-NN graph to sweep. The other graph is held '
                              'at its default (--k_patient_default / --k_condition_default).')
     parser.add_argument('--k_patient_default', default=None, type=int,
                         help='Patient-graph k used when sweeping the condition graph (default: k_true).')
@@ -648,27 +491,21 @@ def main():
                         help='With --k_F_true: sd that the centred delta_true draw is rescaled to.')
     parser.add_argument('--seed', default=0, type=int)
     parser.add_argument('--results_dir', default='Res/knn_k_sweep', type=str)
-    parser.add_argument('--plot_path', default='plots/knn_k_sweep.pdf', type=str)
+    parser.add_argument('--plot_path', default=None, type=str,
+                        help='default plots/knn_k_sweep_bym2[_condition].pdf')
     args = parser.parse_args()
 
     df = run_sweep(args)
 
-    if args.model == 'bym2':
-        plot_path = args.plot_path
-        if plot_path == 'plots/knn_k_sweep.pdf':
-            plot_path = ('plots/knn_k_sweep_bym2_condition.pdf' if args.sweep_graph == 'condition'
-                         else 'plots/knn_k_sweep_bym2.pdf')
-        n_nodes = args.n_conditions if args.sweep_graph == 'condition' else args.n_patients
-        make_plots_bym2(df, n_nodes, plot_path, graph_label=args.sweep_graph)
-        log.info("Summary (mean over reps):")
-        log.info("\n" + df.groupby("k_swept")[["phi_corr", "delta_corr", "lambda_rmse", "prev_rmse",
-                                                "heldout_logloss", "lambda_phi_est", "lambda_delta_est",
-                                                "ref_lambda_rmse", "ref_prev_spearman",
-                                                "runtime_sec"]].mean().to_string())
-    else:
-        make_plots(df, args.n_patients, args.plot_path)
-        log.info("Summary (mean over reps):")
-        log.info("\n" + df.groupby("k")[["phi_corr", "lambda_rmse", "heldout_logloss", "tau_s_abs_err", "runtime_sec"]].mean().to_string())
+    plot_path = args.plot_path or ('plots/knn_k_sweep_bym2_condition.pdf' if args.sweep_graph == 'condition'
+                                   else 'plots/knn_k_sweep_bym2.pdf')
+    n_nodes = args.n_conditions if args.sweep_graph == 'condition' else args.n_patients
+    make_plots_bym2(df, n_nodes, plot_path, graph_label=args.sweep_graph)
+    log.info("Summary (mean over reps):")
+    log.info("\n" + df.groupby("k_swept")[["phi_corr", "delta_corr", "lambda_rmse", "prev_rmse",
+                                            "heldout_logloss", "lambda_phi_est", "lambda_delta_est",
+                                            "ref_lambda_rmse", "ref_prev_spearman",
+                                            "runtime_sec"]].mean().to_string())
 
 
 if __name__ == "__main__":

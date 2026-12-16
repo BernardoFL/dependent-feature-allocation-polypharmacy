@@ -44,7 +44,7 @@ def shard_bounds(n_patients, shard_size):
 
 def run_one(shard_id, start, end, num_shards, out_dir, args):
     shard_dir = os.path.join(out_dir, f'shard_{shard_id:02d}')
-    cmd = [sys.executable, 'run_model.py', '--model', 'bym', '--prior', 'bym2',
+    cmd = [sys.executable, 'run_model.py',
            '--start_idx', str(start), '--end_idx', str(end),
            '--shard_id', str(shard_id), '--num_shards', str(num_shards),
            '--results_dir', shard_dir,
