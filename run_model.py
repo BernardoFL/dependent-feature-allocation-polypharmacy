@@ -11,6 +11,7 @@ sys.path.append('./_dependency')
 os.environ['TF_CPP_MIN_LOG_LEVEL'] = '2'  # Suppress TensorFlow INFO messages
 
 import argparse
+import json
 import logging
 import math
 import time
@@ -410,7 +411,12 @@ def run_bym2_inference(data, args):
         f"({int((~graph_F.nonsingleton_comp).sum())} singleton)"
     )
 
-    model = lambda: bym2_static_model(graph_I, graph_F, binary_data, K=args.interaction_k)
+    # Consensus Monte Carlo shard: fractional prior p(theta_0)^{1/M} on the global parameters.
+    global_prior_scale = 1.0 / args.num_shards
+    if args.num_shards > 1:
+        logging.info(f"Shard {args.shard_id} of {args.num_shards}: global prior raised to 1/{args.num_shards}")
+    model = lambda: bym2_static_model(graph_I, graph_F, binary_data, K=args.interaction_k,
+                                      global_prior_scale=global_prior_scale)
     if args.sampler == 'hmc':
         # Fixed short-trajectory HMC: NUTS's adaptive trajectory doubling was
         # taking very deep trees on this large, correlated ICAR field under a
@@ -434,7 +440,7 @@ def run_bym2_inference(data, args):
     logging.info(f"Running MCMC for BYM2 model with {sampler_desc} kernel...")
     mcmc = MCMC(
         kernel,
-        num_warmup=10000,
+        num_warmup=args.num_warmup,
         num_samples=args.pnum,
         num_chains=4,
         progress_bar=True,
@@ -448,12 +454,20 @@ def run_bym2_inference(data, args):
 
     mcmc.print_summary()
 
-    timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
-    shard_suffix = f"_shard_{args.shard_id}" if args.shard_id is not None else ""
-    results_dir = f'./Res/bym2_{timestamp}{shard_suffix}'
+    if args.results_dir:
+        results_dir = args.results_dir
+    else:
+        timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
+        shard_suffix = f"_shard_{args.shard_id}" if args.shard_id is not None else ""
+        results_dir = f'./Res/bym2_{timestamp}{shard_suffix}'
     os.makedirs(results_dir, exist_ok=True)
 
     np.save(f"{results_dir}/mcmc_samples.npy", {k: np.array(v) for k, v in samples.items()})
+    with open(f"{results_dir}/run_info.json", 'w') as f:
+        json.dump({'start_idx': int(start), 'end_idx': int(end), 'shard_id': args.shard_id,
+                   'num_shards': args.num_shards, 'num_chains': 4, 'num_warmup': args.num_warmup,
+                   'num_samples': args.pnum, 'sampler': sampler_desc,
+                   'interaction_k': args.interaction_k}, f, indent=1)
 
     logging.info(f"Results saved to {results_dir}")
 
@@ -514,6 +528,14 @@ def main():
                         help='Ending index for patient data slicing.')
     parser.add_argument('--shard_id', default=None, type=int,
                         help='Identifier for the current shard.')
+    parser.add_argument('--num_shards', default=1, type=int,
+                        help='--prior bym2: total number of shards M. With M > 1 the prior of the '
+                             'global parameters is raised to 1/M (consensus Monte Carlo); see '
+                             'run_shards.py. Default 1 = unsharded fit.')
+    parser.add_argument('--num_warmup', default=10000, type=int,
+                        help='--prior bym2: number of warmup iterations per chain.')
+    parser.add_argument('--results_dir', default=None, type=str,
+                        help='--prior bym2: output directory (default Res/bym2_<timestamp>[_shard_<id>]).')
     parser.add_argument('--model', default='bym', type=str, choices=['bym','bym_ou'],
                         help='Choose model: bym (static) or bym_ou (temporal OU on phi).')
     parser.add_argument('--prior', default='bym2', type=str, choices=['bym', 'bym2'],
@@ -558,10 +580,16 @@ def main():
     try:
         if args.model == 'bym':
             logging.info("Loading data for BYM (static) model...")
-            A, X_cov, condition_list = load_data(
-                patient_start_idx=args.start_idx,
-                patient_end_idx=args.end_idx
-            )
+            if args.prior == 'bym2':
+                # Slice the cached full data so rows line up with the global patient
+                # indices used to induce the shard's subgraph of G_I.
+                A, X_cov, condition_list = load_data()
+                A = A[args.start_idx:args.end_idx]
+            else:
+                A, X_cov, condition_list = load_data(
+                    patient_start_idx=args.start_idx,
+                    patient_end_idx=args.end_idx
+                )
             # Take first timepoint if 3D
             if A.ndim == 3:
                 A_data = A[:, :, 0]

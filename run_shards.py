@@ -1,195 +1,106 @@
 #!/usr/bin/env python
+"""
+Sharded (consensus Monte Carlo) alternative to the default unsharded BYM2 fit.
+
+Splits the patients into M contiguous shards, fits run_model.py --prior bym2
+on each with the global prior raised to 1/M, and then (unless --no_combine)
+calls combine_shard_results.py to form the consensus posterior
+(Supplement, Section S.6).
+
+Shards are contiguous blocks of the presorted patient order
+(Data/patient_order.npy), so similar patients share a shard and each shard's
+induced subgraph of G_I keeps most of its edges; precompute.py rescales every
+induced subgraph separately.
+
+    python run_shards.py --shard_size 500          # 13 shards: 12 x 500 + 491
+    python run_shards.py --shard_size 500 --jobs 2 # two shards at a time
+
+Output: Res/bym2_sharded_<timestamp>/{manifest.json, shard_00/, shard_01/, ...,
+mcmc_samples.npy (combined)}.
+"""
 
 import os
 import sys
+import json
 import argparse
 import logging
-import json
-import gc
+import subprocess
 from datetime import datetime
-from multiprocessing import Process, Queue
-
-# Local imports
-sys.path.append('./Source')
-sys.path.append('./_dependency')
-os.environ['TF_CPP_MIN_LOG_LEVEL'] = '2'
-
-from dataloader import load_data
+from concurrent.futures import ThreadPoolExecutor
 
 
-def setup_logging(log_dir: str = 'logs') -> str:
-    if not os.path.exists(log_dir):
-        os.makedirs(log_dir)
-
-    timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
-    log_file = os.path.join(log_dir, f'shards_only_run_{timestamp}.log')
-
-    logging.basicConfig(
-        level=logging.INFO,
-        format='%(asctime)s - %(levelname)s - %(message)s',
-        handlers=[
-            logging.FileHandler(log_file),
-            logging.StreamHandler()
-        ]
-    )
-    logging.info(f"Logging to {log_file}")
+def setup_logging(log_dir='logs'):
+    os.makedirs(log_dir, exist_ok=True)
+    log_file = os.path.join(log_dir, f"bym2_shards_{datetime.now().strftime('%Y%m%d_%H%M%S')}.log")
+    logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s',
+                        handlers=[logging.FileHandler(log_file), logging.StreamHandler()])
     return log_file
 
 
-def get_total_patients() -> int:
-    try:
-        _, _, _ = load_data(batch_size=1)
-        A_full, _, _ = load_data(batch_size=None)
-        total_patients = A_full.shape[0]
-        logging.info(f"Total patients in dataset: {total_patients}")
-        return total_patients
-    except Exception as exc:
-        logging.error(f"Error getting total patients: {exc}")
-        raise
+def shard_bounds(n_patients, shard_size):
+    starts = range(0, n_patients, shard_size)
+    return [(s, min(s + shard_size, n_patients)) for s in starts]
 
 
-def _run_shard_process(shard_start: int, shard_size: int, pnum: int, shard_id: int, queue: Queue) -> None:
-    try:
-        logging.info(f"--- Starting Shard {shard_id} (PID: {os.getpid()}) ---")
-
-        patient_indices = list(range(shard_start, shard_start + shard_size))
-        patient_indices_str = ",".join(map(str, patient_indices))
-
-        shard_args = [
-            sys.executable, 'run_model.py',
-            '--pnum', str(pnum),
-            '--patient_indices', patient_indices_str
-        ]
-
-        env = os.environ.copy()
-        env['SHARD_START'] = str(shard_start)
-        env['SHARD_ID'] = str(shard_id)
-
-        logging.info(f"Command: {' '.join(shard_args)}")
-
-        # Stream output directly; avoid buffering to memory
-        import subprocess
-        subprocess.run(
-            shard_args,
-            env=env,
-            check=True,
-        )
-
-        # Locate latest results directory produced by run_model.py
-        res_path = './Res'
-        results_dir = None
-        if os.path.exists(res_path):
-            dirs = [
-                os.path.join(res_path, d)
-                for d in os.listdir(res_path)
-                if d.startswith('hierarchical_gp_') and os.path.isdir(os.path.join(res_path, d))
-            ]
-            if dirs:
-                results_dir = max(dirs, key=os.path.getmtime)
-
-        if results_dir is None:
-            queue.put(f"ERROR: Could not find results directory for shard {shard_id}")
-        else:
-            queue.put(results_dir)
-
-    except Exception as exc:
-        queue.put(f"ERROR: Shard {shard_id} failed with error: {exc}")
+def run_one(shard_id, start, end, num_shards, out_dir, args):
+    shard_dir = os.path.join(out_dir, f'shard_{shard_id:02d}')
+    cmd = [sys.executable, 'run_model.py', '--model', 'bym', '--prior', 'bym2',
+           '--start_idx', str(start), '--end_idx', str(end),
+           '--shard_id', str(shard_id), '--num_shards', str(num_shards),
+           '--results_dir', shard_dir,
+           '--pnum', str(args.pnum), '--num_warmup', str(args.num_warmup),
+           '--sampler', args.sampler, '--max_tree_depth', str(args.max_tree_depth),
+           '--interaction_k', str(args.interaction_k)]
+    logging.info(f"Shard {shard_id}: patients [{start}, {end}) -> {shard_dir}")
+    subprocess.run(cmd, check=True)
+    return shard_dir
 
 
-def run_shard(shard_start: int, shard_size: int, pnum: int, shard_id: int) -> str:
-    queue: Queue = Queue()
-    process: Process = Process(target=_run_shard_process, args=(shard_start, shard_size, pnum, shard_id, queue))
-    process.start()
-    process.join()
-    try:
-        result = queue.get(timeout=600)
-    except Exception:
-        result = "ERROR: No result received from shard process"
-    finally:
-        try:
-            queue.close()
-            queue.join_thread()
-        except Exception:
-            pass
-        if process.is_alive():
-            process.terminate()
-        gc.collect()
-    return result
-
-
-def save_manifest(shard_results, failed_shards, args, total_patients) -> str:
-    timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
-    out_dir = f'./Res/sharded_run_{timestamp}'
-    os.makedirs(out_dir, exist_ok=True)
-    manifest_path = os.path.join(out_dir, 'manifest.json')
-
-    manifest = {
-        'timestamp': timestamp,
-        'total_patients': total_patients,
-        'shard_size': args.shard_size,
-        'pnum': args.pnum,
-        'num_shards_planned': (total_patients + args.shard_size - 1) // args.shard_size,
-        'shard_results_dirs': shard_results,
-        'failed_shards': failed_shards,
-        'args': vars(args),
-    }
-
-    with open(manifest_path, 'w') as f:
-        json.dump(manifest, f, indent=2)
-
-    logging.info(f"Manifest saved to {manifest_path}")
-    return manifest_path
-
-
-def main() -> None:
-    parser = argparse.ArgumentParser(description='Run shards only and write a manifest for later combination')
-    parser.add_argument('--pnum', default=500, type=int, help='Number of posterior samples per shard')
-    parser.add_argument('--shard_size', default=1000, type=int, help='Number of patients per shard')
-    args = parser.parse_args()
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument('--shard_size', default=500, type=int, help='Patients per shard (last shard takes the rest).')
+    ap.add_argument('--n_patients', default=None, type=int,
+                    help='Use only the first n patients (for quick tests); default all.')
+    ap.add_argument('--pnum', default=5000, type=int, help='Post-warmup draws per chain.')
+    ap.add_argument('--num_warmup', default=10000, type=int)
+    ap.add_argument('--sampler', default='nuts', choices=['nuts', 'hmc'])
+    ap.add_argument('--max_tree_depth', default=8, type=int)
+    ap.add_argument('--interaction_k', default=5, type=int)
+    ap.add_argument('--jobs', default=1, type=int,
+                    help='Shards fitted concurrently; each already runs 4 chains in parallel.')
+    ap.add_argument('--out_dir', default=None)
+    ap.add_argument('--no_combine', action='store_true', help='Only fit the shards.')
+    args = ap.parse_args()
 
     setup_logging()
-    logging.info(f"Starting shards-only run. Arguments: {args}")
+    os.environ['TF_CPP_MIN_LOG_LEVEL'] = '2'
+    from dataloader import load_data
+    A, _, _ = load_data()
+    n_total = A.shape[0]
+    n = min(args.n_patients or n_total, n_total)
 
-    try:
-        total_patients = get_total_patients()
-        num_shards = (total_patients + args.shard_size - 1) // args.shard_size
-        logging.info(f"Total patients: {total_patients}")
-        logging.info(f"Shard size: {args.shard_size}")
-        logging.info(f"Number of shards: {num_shards}")
+    bounds = shard_bounds(n, args.shard_size)
+    M = len(bounds)
+    out_dir = args.out_dir or f"Res/bym2_sharded_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
+    os.makedirs(out_dir, exist_ok=True)
+    logging.info(f"{n} patients in {M} shards of up to {args.shard_size}; output {out_dir}")
 
-        shard_results = []
-        failed_shards = []
+    with ThreadPoolExecutor(max_workers=args.jobs) as pool:
+        futures = [pool.submit(run_one, m, s, e, M, out_dir, args) for m, (s, e) in enumerate(bounds)]
+        shard_dirs = [f.result() for f in futures]
 
-        for shard_id in range(num_shards):
-            shard_start = shard_id * args.shard_size
-            shard_size = min(args.shard_size, total_patients - shard_start)
-            logging.info(f"Processing shard {shard_id + 1}/{num_shards}")
+    manifest = {'n_patients': n, 'num_shards': M, 'shard_size': args.shard_size,
+                'shards': [{'shard_id': m, 'start_idx': s, 'end_idx': e, 'dir': d}
+                           for m, ((s, e), d) in enumerate(zip(bounds, shard_dirs))],
+                'args': vars(args)}
+    manifest_path = os.path.join(out_dir, 'manifest.json')
+    with open(manifest_path, 'w') as f:
+        json.dump(manifest, f, indent=1)
+    logging.info(f"Wrote {manifest_path}")
 
-            result = run_shard(shard_start, shard_size, args.pnum, shard_id + 1)
-            if isinstance(result, str) and result.startswith('ERROR:'):
-                logging.error(result)
-                failed_shards.append(shard_id + 1)
-            else:
-                shard_results.append(result)
-                logging.info(f"Shard {shard_id + 1} completed: {result}")
-
-        if failed_shards:
-            logging.warning(f"Failed shards: {failed_shards}")
-
-        manifest_path = save_manifest(shard_results, failed_shards, args, total_patients)
-        logging.info("Shards-only execution completed.")
-        logging.info(f"Manifest path: {manifest_path}")
-
-    except Exception as exc:
-        logging.error(f"An error occurred during shards-only execution: {exc}", exc_info=True)
-        raise
-    finally:
-        gc.collect()
+    if not args.no_combine:
+        subprocess.run([sys.executable, 'combine_shard_results.py', '--manifest', manifest_path], check=True)
 
 
 if __name__ == '__main__':
     main()
-
-
-
-

@@ -76,11 +76,27 @@ the interaction summaries and figures.
 
 ### Alternative: sharded fit
 
-`run_shards.py` and `combine_shard_results.py` split patients into shards, fit
-each shard separately and combine the subposteriors by a Wasserstein
-barycenter. They are kept as an alternative to the default unsharded fit and
-were written for an earlier version of the model; they still need porting to
-the BYM2 parameter names before use.
+Consensus Monte Carlo (Supplement, Section S.6) as an alternative to the
+default unsharded fit:
+
+```bash
+python run_shards.py --shard_size 500       # 13 shards (12 x 500 + 491), then combines
+python paper_results.py --run Res/bym2_sharded_<timestamp>
+```
+
+- `run_shards.py` fits `run_model.py --num_shards M` on contiguous blocks of
+  the presorted patient order. Each shard uses the induced subgraph of G_I,
+  rescaled separately, and the prior of the global parameters
+  θ₀ = (μ, τ_φ, λ_φ, τ_δ, λ_δ, σ_η, δ) is raised to 1/M. Defaults: NUTS,
+  max tree depth 8, 10,000 warmup, 5,000 draws per chain, one shard at a time
+  (`--jobs` for more).
+- `combine_shard_results.py --manifest <dir>/manifest.json` (run
+  automatically) combines θ₀ by the free-support 2-Wasserstein barycenter,
+  with λ on the logit scale, and concatenates the shard-specific φ and η. ζ is
+  only identified up to a rotation that differs between shards, so it is kept
+  per shard and the interaction is evaluated within shard. Comparisons of η
+  across shards, such as cos(η_i, η_j), are not meaningful for a sharded fit.
+  Per-shard R̂ is in `combine_info.json`.
 
 ## Rebuilding the precomputed inputs
 
@@ -100,7 +116,7 @@ reuses `Data/cached/` when present.
 ## Tests
 
 ```bash
-pytest test_bym2_precompute.py test_bym2_interaction.py
+pytest test_bym2_precompute.py test_bym2_interaction.py test_bym2_shards.py
 ```
 
 `bym2_spec.md` documents the BYM2 parametrization and implementation choices.

@@ -15,6 +15,7 @@ import jax.numpy as jnp
 import numpy as np
 import numpyro
 import numpyro.distributions as dist
+from numpyro import handlers
 
 from precompute import sd_exponential_rate
 
@@ -58,22 +59,30 @@ def icar_log_prob(u, edge_index, edge_weight):
     return -0.5 * jnp.sum(edge_weight * diff ** 2)
 
 
-def bym2_effect(name, graph: GraphData, sd_U=1.0, sd_alpha=0.01):
+def bym2_effect(name, graph: GraphData, sd_U=1.0, sd_alpha=0.01, hyper_scale=1.0, field_scale=1.0):
     """
     One BYM2-mixed effect vector (used for both phi over patients/G_I and
     delta over conditions/G_F). Returns the assembled effect, exposed as a
     numpyro.deterministic under `name`.
+
+    hyper_scale / field_scale multiply the log prior of (sd, lambda) and of
+    the field (v, u) respectively. They implement the fractional prior
+    p^{1/M} of consensus Monte Carlo for whichever parts are global across
+    shards; the soft sum-to-zero constraints are identification devices,
+    not prior information, and are never scaled.
     """
     n = graph.n
     theta_U = sd_exponential_rate(sd_alpha, sd_U)
 
-    sd = numpyro.sample(f"sd_{name}", dist.Exponential(theta_U))
-    lam = numpyro.sample(f"lambda_{name}", dist.Uniform(0.0, 1.0))
-    numpyro.factor(f"lambda_{name}_pc", jnp.interp(lam, graph.lambda_grid, graph.log_pi_grid))
+    with handlers.scale(scale=hyper_scale):
+        sd = numpyro.sample(f"sd_{name}", dist.Exponential(theta_U))
+        lam = numpyro.sample(f"lambda_{name}", dist.Uniform(0.0, 1.0))
+        numpyro.factor(f"lambda_{name}_pc", jnp.interp(lam, graph.lambda_grid, graph.log_pi_grid))
 
-    v = numpyro.sample(f"v_{name}", dist.Normal(0.0, 1.0).expand([n]).to_event(1))
-    u = numpyro.sample(f"u_{name}", dist.ImproperUniform(dist.constraints.real, (), (n,)))
-    numpyro.factor(f"u_{name}_icar", icar_log_prob(u, graph.edge_index, graph.edge_weight))
+    with handlers.scale(scale=field_scale):
+        v = numpyro.sample(f"v_{name}", dist.Normal(0.0, 1.0).expand([n]).to_event(1))
+        u = numpyro.sample(f"u_{name}", dist.ImproperUniform(dist.constraints.real, (), (n,)))
+        numpyro.factor(f"u_{name}_icar", icar_log_prob(u, graph.edge_index, graph.edge_weight))
 
     # Singletons carry no structured information (5.2 / precompute 4.2 item 4):
     # zero them out and let the iid v component account for them.
@@ -98,7 +107,7 @@ def bym2_effect(name, graph: GraphData, sd_U=1.0, sd_alpha=0.01):
     return numpyro.deterministic(name, eff)
 
 
-def bym2_interaction(I, C, K=5, sd_U=1.0, sd_alpha=0.01):
+def bym2_interaction(I, C, K=5, sd_U=1.0, sd_alpha=0.01, sd_scale=1.0):
     """
     Low-rank patient-condition interaction eta_i' theta_c (K latent factors,
     K=5 by default), added on top of the additive mu + phi[i] + delta[c]
@@ -140,7 +149,8 @@ def bym2_interaction(I, C, K=5, sd_U=1.0, sd_alpha=0.01):
     on Lambda in bym2_static_model.
     """
     theta_U = sd_exponential_rate(sd_alpha, sd_U)
-    sd_inter = numpyro.sample("sd_inter", dist.Exponential(theta_U))
+    with handlers.scale(scale=sd_scale):
+        sd_inter = numpyro.sample("sd_inter", dist.Exponential(theta_U))
 
     eta_raw = numpyro.sample("eta_raw", dist.Normal(0.0, 1.0).expand([I, K]).to_event(2))
     theta_raw = numpyro.sample("theta_raw", dist.Normal(0.0, 1.0).expand([C, K]).to_event(2))
@@ -151,7 +161,8 @@ def bym2_interaction(I, C, K=5, sd_U=1.0, sd_alpha=0.01):
     return sd_inter, eta, theta
 
 
-def bym2_static_model(graph_I: GraphData, graph_F: GraphData, y, sd_U=1.0, sd_alpha=0.01, K=5):
+def bym2_static_model(graph_I: GraphData, graph_F: GraphData, y, sd_U=1.0, sd_alpha=0.01, K=5,
+                      global_prior_scale=1.0):
     """
     Lambda[i, c] = mu + phi[i] + delta[c] + eta[i]' theta[c]
     A[i, c] ~ Bernoulli(sigmoid(Lambda[i, c]))
@@ -161,10 +172,18 @@ def bym2_static_model(graph_I: GraphData, graph_F: GraphData, y, sd_U=1.0, sd_al
     low-rank patient-condition interaction (see bym2_interaction). The
     likelihood line is copied verbatim from run_model.py::bym_model -
     unchanged per spec section 8.
+
+    global_prior_scale = 1/M fits one of M consensus Monte Carlo shards: the
+    prior of the global parameters theta_0 = (mu, sd_phi, lambda_phi, delta
+    and its hyperparameters, sd_inter) is raised to the power 1/M, while the
+    shard-specific phi field and the interaction loadings keep their full
+    prior (Supplement, Section S.6). The default 1.0 is the unsharded model.
     """
-    mu = numpyro.sample("mu", dist.Normal(0.0, 5.0))
-    phi = bym2_effect("phi", graph_I, sd_U=sd_U, sd_alpha=sd_alpha)
-    delta = bym2_effect("delta", graph_F, sd_U=sd_U, sd_alpha=sd_alpha)
+    g = global_prior_scale
+    with handlers.scale(scale=g):
+        mu = numpyro.sample("mu", dist.Normal(0.0, 5.0))
+    phi = bym2_effect("phi", graph_I, sd_U=sd_U, sd_alpha=sd_alpha, hyper_scale=g)
+    delta = bym2_effect("delta", graph_F, sd_U=sd_U, sd_alpha=sd_alpha, hyper_scale=g, field_scale=g)
 
     # Deliberately NOT a numpyro.deterministic: at full data scale (I~6491,
     # C~43) tracking a per-draw (I, C) site here - on top of the extra
@@ -175,6 +194,7 @@ def bym2_static_model(graph_I: GraphData, graph_F: GraphData, y, sd_U=1.0, sd_al
     # mu + phi[:, None] + delta[None, :] [+ (sd_inter / sqrt(K)) * (eta @ theta.T)].
     Lambda = mu + phi[:, None] + delta[None, :]
     if K > 0:
-        sd_inter, eta, theta = bym2_interaction(graph_I.n, graph_F.n, K=K, sd_U=sd_U, sd_alpha=sd_alpha)
+        sd_inter, eta, theta = bym2_interaction(graph_I.n, graph_F.n, K=K, sd_U=sd_U, sd_alpha=sd_alpha,
+                                                sd_scale=g)
         Lambda = Lambda + (sd_inter / jnp.sqrt(K)) * (eta @ theta.T)
     numpyro.sample("obs", dist.Bernoulli(logits=Lambda), obs=y)
