@@ -23,3 +23,6 @@ __pycache__/
 .ipynb_checkpoints/
 .pytest_cache/
 .DS_Store
+
+# Local unpacked data bundle
+pharmacyalloc_bundle_*/
