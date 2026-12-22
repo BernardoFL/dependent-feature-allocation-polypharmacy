@@ -157,11 +157,10 @@ def build_condition_graph(locations, k_condition):
 
 
 def bym2_model_masked(graph_I, graph_F, y, obs_mask, K=5):
-    """Mirrors bym2_model.py::bym2_static_model, with held-out masking added.
-    Ground-truth data has no true interaction term
-    (generate_ground_truth still uses the legacy phi+delta-only generator,
-    unchanged per spec section 8), so this is also a check that adding the
-    interaction term doesn't hurt phi/delta recovery when it isn't needed."""
+    """BYM2 prior plus optional low-rank interaction with held-out entry masking.
+    Ground-truth data has no true interaction term, so this also verifies that
+    including the interaction term does not degrade phi/delta recovery when it
+    is not needed."""
     mu = numpyro.sample("mu", dist.Normal(0.0, 5.0))
     phi = bym2_effect("phi", graph_I)
     delta = bym2_effect("delta", graph_F)
@@ -190,20 +189,11 @@ def fit_and_evaluate_bym2(key, truth, W_F, k_infer, num_warmup, num_samples,
     mask_j = jnp.array(truth['obs_mask'])
 
     if sampler == 'hmc':
-        # Fixed short-trajectory HMC, mirroring run_model.py::run_bym2_inference.
-        # NOTE: validated (see knn_k_sweep notes) to NOT converge at this I=50
-        # simulation scale even with num_warmup=10000 and 4 chains (r_hat up to
-        # ~32, chains collapsing to different sd_phi/lambda_phi values) -- the
-        # funnel that production dodges by using 8 fixed steps only becomes a
-        # problem at production's much larger I~6491 scale where NUTS's adaptive
-        # tree depth is too slow; at I=50, NUTS is both fast and convergent.
-        # Kept here for completeness/production-parity checks, not for the sweep.
+        # Optional fixed-step HMC diagnostic (NUTS is used for all reported results).
         kernel = HMC(bym2_model_masked, num_steps=hmc_num_steps, trajectory_length=None)
     else:
         kernel = NUTS(bym2_model_masked)
-    # num_chains=4 mirrors production (run_model.py::run_bym2_inference) and, unlike a
-    # single chain, lets us compute r_hat -- necessary here since single-chain fits can
-    # silently land in different funnel modes (see note above).
+    # Use 4 parallel chains so split R-hat can be monitored on every fit.
     mcmc = MCMC(kernel, num_warmup=num_warmup, num_samples=num_samples,
                 num_chains=4, progress_bar=False, chain_method='parallel')
 
@@ -468,14 +458,14 @@ def main():
     parser.add_argument('--num_warmup', default=800, type=int)
     parser.add_argument('--num_samples', default=500, type=int)
     parser.add_argument('--sampler', default='nuts', type=str, choices=['nuts', 'hmc'],
-                        help='hmc = fixed short-trajectory HMC, mirroring run_model.py --sampler hmc.')
+                        help='MCMC kernel: nuts (default, used for all reported sweeps) or fixed-step hmc.')
     parser.add_argument('--hmc_num_steps', default=8, type=int,
                         help='Fixed number of leapfrog steps per iteration when --sampler hmc.')
     parser.add_argument('--interaction_k', default=5, type=int,
                         help='Number of latent factors K in the low-rank '
                              'eta_i\' theta_c interaction term (bym2_model.py::bym2_interaction). '
-                             'Set to 0 to disable it. Ground truth has no true interaction '
-                             '(spec section 8), so this checks it does not hurt recovery.')
+                             'Set to 0 to disable it. Ground truth has no true interaction, '
+                             'so this checks it does not hurt recovery.')
     parser.add_argument('--sweep_graph', default='patient', type=str, choices=['patient', 'condition'],
                         help='Which k-NN graph to sweep. The other graph is held '
                              'at its default (--k_patient_default / --k_condition_default).')
@@ -483,7 +473,7 @@ def main():
                         help='Patient-graph k used when sweeping the condition graph (default: k_true).')
     parser.add_argument('--k_condition_default', default=10, type=int,
                         help='Condition-graph k used when sweeping the patient graph (clipped to C-1; '
-                             '10 matches run_model.py).')
+                             'default 10 matches the application).')
     parser.add_argument('--k_F_true', default=None, type=int,
                         help='If set, delta_true is drawn from a GMRF on a k_F_true-NN condition graph '
                              'and the inference condition graph is built on the same locations.')

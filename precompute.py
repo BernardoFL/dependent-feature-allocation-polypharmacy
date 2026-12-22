@@ -5,7 +5,7 @@ Pure NumPy/SciPy (no JAX): builds k-NN adjacency matrices, rescales their ICAR
 precision so the geometric-mean marginal variance is 1 (Sorbye & Rue, 2014),
 handles disconnected graphs component-by-component (Freni-Sterrantino,
 Ventrucci & Rue, 2018), and tabulates the PC prior for the BYM2 mixing weight
-(Simpson et al., 2017). See bym2_spec.md for the derivations.
+(Simpson et al., 2017). See Sections 3.2--3.3 and Supplement S.1 for the derivations.
 
 Everything here is deterministic given an adjacency matrix, so results are
 cached to disk under ``Data/cached/bym2/`` keyed by a hash of the adjacency
@@ -30,9 +30,7 @@ def build_knn_graph(indices, n=None, k=10):
     Symmetrized boolean k-NN adjacency from a precomputed KNN ``indices`` array.
 
     ``indices`` is (N_total, n_neighbors_available), sorted by increasing
-    distance, with column 0 conventionally the self match (this mirrors the
-    slicing already used in run_model.py's patient graph construction -
-    spec section 8 says the graph construction itself must not change).
+    distance, with column 0 conventionally the self match.
 
     Parameters
     ----------

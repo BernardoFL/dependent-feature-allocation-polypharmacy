@@ -135,6 +135,7 @@ def run_nuts(graph_I, graph_F, stats, args, K, seed, init_params=None):
         num_warmup=args.num_warmup,
         num_samples=args.pnum,
         num_chains=args.num_chains,
+        thinning=args.thinning,
         progress_bar=True,
         jit_model_args=True,
         chain_method="parallel",
@@ -389,6 +390,7 @@ def run_full_mode(args, Y_drugs, B, cond_names, graph_I, graph_F):
         "num_chains": args.num_chains,
         "num_warmup": args.num_warmup,
         "num_samples": args.pnum,
+        "thinning": args.thinning,
         "max_tree_depth": args.max_tree_depth,
         "target_accept_prob": args.target_accept_prob,
         "init_from": args.init_from,
@@ -463,6 +465,7 @@ def main():
     ap.add_argument("--num_chains", default=4, type=int)
     ap.add_argument("--num_warmup", default=2000, type=int)
     ap.add_argument("--pnum", default=2500, type=int)
+    ap.add_argument("--thinning", default=1, type=int)
     ap.add_argument("--max_tree_depth", default=8, type=int)
     ap.add_argument("--target_accept_prob", default=0.85, type=float)
     ap.add_argument("--holdout_frac", default=0.15, type=float)

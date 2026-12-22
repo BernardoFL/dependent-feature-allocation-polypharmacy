@@ -9,7 +9,7 @@ Data are simulated with a true off-label rate eps_true (latent allocation A draw
 from the BYM2-style field; each condition a patient has triggers one of its
 indicated drugs uniformly at random; every drug is additionally prescribed
 off-label with probability eps_true). The model is then refit over a grid of
-inference eps, with A relaxed to sigma(Lambda) as in simulation_bym_fdr.ipynb.
+inference eps, with A relaxed to sigma(Lambda) as in run_simulations.py.
 
 A single fixed dataset per eps_true branch is reused for every (rep, eps) fit, so
 comparisons across eps are not confounded by changes in the data; `rep` indexes
@@ -58,7 +58,7 @@ log = logging.getLogger("eps_drug_sweep")
 
 def generate_drug_condition_matrix(key, D, C, avg_conditions_per_drug):
     """Binary B (D x C) with density avg/C; every condition gets at least one drug
-    (as simulation_bym_fdr.ipynb::generate_drug_condition_matrix)."""
+    (as run_simulations.py::generate_drug_condition_matrix)."""
     k1, k2 = random.split(key)
     B = np.array(random.bernoulli(k1, avg_conditions_per_drug / C, shape=(D, C))).astype(np.float64)
     empty = np.where(B.sum(0) == 0)[0]
@@ -70,7 +70,7 @@ def generate_drug_condition_matrix(key, D, C, avg_conditions_per_drug):
 def generate_drug_observations(key, A, B, eps):
     """Each condition a patient has triggers one indicated drug uniformly at random;
     every drug is also prescribed off-label with probability eps
-    (as simulation_bym_fdr.ipynb::generate_drug_observations)."""
+    (as run_simulations.py::generate_drug_observations)."""
     I, C = A.shape
     D = B.shape[0]
     rng = np.random.default_rng(int(random.randint(key, (), 0, 2 ** 31 - 1)))
@@ -114,7 +114,7 @@ def generate_ground_truth(key, P, eps_true):
 
 
 # --------------------------------------------------------------------------
-# Model (simulation_bym_fdr.ipynb::bym2_drug_model_masked, with the min(1, .) of Eq. (5))
+# Model (continuous relaxation of Eqs. (1)-(2) with the min(1, .) cap)
 # --------------------------------------------------------------------------
 
 def drug_probs_fn(q, B, eps):
