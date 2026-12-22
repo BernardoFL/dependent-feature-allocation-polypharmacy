@@ -71,7 +71,7 @@ def scale_param_table(samples, num_chains=NUM_CHAINS):
     return pd.DataFrame(rows)
 
 
-def pseudo_truth():
+def pseudo_truth(data_dir="Data"):
     """
     A^o (N x C) with values 1, 0, or NaN, built directly from the binary
     drug-category matrix B (D x C) and Visit-1 prescriptions Y_drugs (N x D).
@@ -79,7 +79,8 @@ def pseudo_truth():
     """
     from drug_likelihood import load_visit1_drug_data
 
-    Y_drugs, B, _, cond_names = load_visit1_drug_data()
+    cache_path = os.path.join(data_dir, "cached", "visit1_drug_data.npz")
+    Y_drugs, B, _, cond_names = load_visit1_drug_data(cache_path=cache_path)
     L_d = B.sum(axis=1)
     B_unique = B * (L_d == 1)[:, None]
 
@@ -127,21 +128,23 @@ def example_patients(P_mean, Ao, condition_names, n=3, seed=0, patients=None, th
 def main():
     ap = argparse.ArgumentParser(description="Compute Tables 1, 2, and S.1 from a BYM2 NUTS fit.")
     ap.add_argument("--run", required=True, help="Run directory containing mcmc_samples.npy")
+    ap.add_argument("--data_dir", default="Data", help="Directory containing cached drug data (default: Data)")
+    ap.add_argument("--num_chains", default=NUM_CHAINS, type=int, help="Number of chains in the run")
     ap.add_argument("--out_dir", default=None, help="Output directory (default: <run>/paper_tables)")
     args = ap.parse_args()
     out_dir = args.out_dir or os.path.join(args.run, "paper_tables")
     os.makedirs(out_dir, exist_ok=True)
 
     samples = load_samples(args.run)
-    print(f"Loaded {args.run}: {samples['mu'].shape[0]} draws ({NUM_CHAINS} chains)")
+    print(f"Loaded {args.run}: {samples['mu'].shape[0]} draws ({args.num_chains} chains)")
 
-    table2 = scale_param_table(samples)
+    table2 = scale_param_table(samples, num_chains=args.num_chains)
     print("\nTable 2: posterior means and split R-hat")
     print(table2.to_string(index=False, float_format="%.2f"))
 
     P_mean = posterior_mean_prob(samples)
     del samples
-    Ao, names = pseudo_truth()
+    Ao, names = pseudo_truth(data_dir=args.data_dir)
     np.save(os.path.join(out_dir, "P_mean.npy"), P_mean)
     np.save(os.path.join(out_dir, "A_pseudo_truth.npy"), Ao)
     pd.Series(names).to_csv(os.path.join(out_dir, "condition_names.csv"), index=False, header=False)
@@ -154,17 +157,18 @@ def main():
     print(f"  defined entries: {n_def} of {Ao.size} (undefined: {n_na}, {100.0 * n_na / Ao.size:.2f}%)")
 
     random_tab, n_eligible = example_patients(P_mean, Ao, names)
-    paper_tab, _ = example_patients(P_mean, Ao, names, patients=PAPER_PATIENTS)
     print(f"\nTable S.1: {n_eligible} patients have an imputed category")
     print("  random selection (seed 0):")
     print(random_tab.to_string(index=False))
-    print("  paper patients:")
-    print(paper_tab.to_string(index=False))
 
     table1.to_csv(os.path.join(out_dir, "table1_confusion.csv"))
     table2.to_csv(os.path.join(out_dir, "table2_scale_params.csv"), index=False)
     random_tab.to_csv(os.path.join(out_dir, "tableS1_random_patients.csv"), index=False)
-    paper_tab.to_csv(os.path.join(out_dir, "tableS1_paper_patients.csv"), index=False)
+    if max(PAPER_PATIENTS) < P_mean.shape[0]:
+        paper_tab, _ = example_patients(P_mean, Ao, names, patients=PAPER_PATIENTS)
+        print("  paper patients:")
+        print(paper_tab.to_string(index=False))
+        paper_tab.to_csv(os.path.join(out_dir, "tableS1_paper_patients.csv"), index=False)
     print(f"\nSaved tables, P_mean, and A^o to {out_dir}/")
 
 

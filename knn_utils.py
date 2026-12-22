@@ -1,24 +1,24 @@
 import numpy as np
 
-# Caches for lazy loading
-_patient_knn_cache = None
-_condition_knn_cache = None
+# Caches for lazy loading (keyed by data_dir)
+_patient_knn_cache = {}
+_condition_knn_cache = {}
 
-def load_condition_knn(lazy_load=False):
+def load_condition_knn(lazy_load=False, data_dir="Data"):
     """
     Load precomputed KNN distance matrix for conditions.
     
     Args:
         lazy_load (bool): If True, use cached data if available.
+        data_dir (str): Directory containing condition_knn_distances.npz.
     
     Returns:
         dict: Dictionary containing KNN data.
     """
-    global _condition_knn_cache
-    if lazy_load and _condition_knn_cache is not None:
-        return _condition_knn_cache
+    if lazy_load and data_dir in _condition_knn_cache:
+        return _condition_knn_cache[data_dir]
         
-    data = np.load("Data/condition_knn_distances.npz")
+    data = np.load(f"{data_dir}/condition_knn_distances.npz")
     knn_data = {
         'distances': data['distances'],
         'indices': data['indices'],
@@ -27,25 +27,25 @@ def load_condition_knn(lazy_load=False):
     }
     
     if lazy_load:
-        _condition_knn_cache = knn_data
+        _condition_knn_cache[data_dir] = knn_data
         
     return knn_data
 
-def load_patient_knn(lazy_load=False):
+def load_patient_knn(lazy_load=False, data_dir="Data"):
     """
     Load precomputed KNN distance matrix for patients.
     
     Args:
         lazy_load (bool): If True, use cached data if available.
+        data_dir (str): Directory containing patient_knn_distances.npz.
     
     Returns:
         dict: Dictionary containing KNN data.
     """
-    global _patient_knn_cache
-    if lazy_load and _patient_knn_cache is not None:
-        return _patient_knn_cache
+    if lazy_load and data_dir in _patient_knn_cache:
+        return _patient_knn_cache[data_dir]
         
-    data = np.load("Data/patient_knn_distances.npz")
+    data = np.load(f"{data_dir}/patient_knn_distances.npz")
     knn_data = {
         'distances': data['distances'],
         'indices': data['indices'],
@@ -54,7 +54,7 @@ def load_patient_knn(lazy_load=False):
     }
     
     if lazy_load:
-        _patient_knn_cache = knn_data
+        _patient_knn_cache[data_dir] = knn_data
         
     return knn_data
 

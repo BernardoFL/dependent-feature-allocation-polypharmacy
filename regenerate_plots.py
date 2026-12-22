@@ -16,17 +16,36 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
-from dataloader import load_data
-
 DISPLAY_RENAME = {
     "Antiplatelets": "Antiplatelets Therapy",
     "Anticoagulants": "Anticoagulant Therapy",
 }
 
 
+def _load_emp_freq_and_names(data_dir="Data"):
+    """Load category display names and empirical prevalences (supports both real Data/ and synthetic demo_data/)."""
+    cache_path = os.path.join(data_dir, "cached", "visit1_drug_data.npz")
+    if data_dir == "Data" and os.path.exists("Data/cached/patient_data.pkl"):
+        from dataloader import load_data
+
+        A_full, _, condition_list = load_data()
+        A0 = np.asarray(A_full[:, :, 0] if A_full.ndim == 3 else A_full)
+        cond_names = [DISPLAY_RENAME.get(c.name, c.name) for c in condition_list]
+        emp_freq = (A0 > 0.5).mean(axis=0).astype(float)
+        return emp_freq, cond_names
+
+    from drug_likelihood import load_visit1_drug_data
+
+    Y_drugs, B, _, raw_names = load_visit1_drug_data(cache_path=cache_path)
+    cond_names = [DISPLAY_RENAME.get(n, n) for n in raw_names]
+    emp_freq = ((Y_drugs @ B) > 0).mean(axis=0).astype(float)
+    return emp_freq, cond_names
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--run", required=True, help="Run directory containing mcmc_samples.npy")
+    ap.add_argument("--data_dir", default="Data", help="Directory containing cached drug data (default: Data)")
     ap.add_argument("--out_dir", default="plots", help="Output directory for PDF figures")
     ap.add_argument("--K", default=5, type=int)
     args = ap.parse_args()
@@ -34,9 +53,7 @@ def main():
     os.makedirs(args.out_dir, exist_ok=True)
     samples = np.load(os.path.join(args.run, "mcmc_samples.npy"), allow_pickle=True).item()
 
-    A_full, _, condition_list = load_data()
-    A0 = np.asarray(A_full[:, :, 0] if A_full.ndim == 3 else A_full)
-    cond_names = [DISPLAY_RENAME.get(c.name, c.name) for c in condition_list]
+    emp_freq, cond_names = _load_emp_freq_and_names(args.data_dir)
     C = len(cond_names)
 
     # ------------------------------------------------------------------
@@ -48,7 +65,6 @@ def main():
     ci_hi = np.quantile(delta_samples, 0.975, axis=0)
     yerr = np.vstack([delta_mean - ci_lo, ci_hi - delta_mean])
 
-    emp_freq = (A0 > 0.5).mean(axis=0).astype(float)
     scale_delta = float(np.sum(np.abs(delta_mean))) or 1.0
     scale_emp = float(np.sum(emp_freq)) or 1.0
 

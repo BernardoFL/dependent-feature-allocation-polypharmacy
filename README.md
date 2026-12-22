@@ -37,7 +37,32 @@ real-data scripts.
 | Sec. 5: Simulation study (PPV, $\sigma_\eta$, Figs. 2 and 3) | `run_simulations.py` |
 | Sec. S.2: Graph truncation sensitivity ($k_I, k_F$; Figs. S.2 and S.3) | `scripts/run_knn_sweeps.sh`, `knn_k_sweep_experiment.py`, `knn_k_sweep_analysis.ipynb` |
 | Sec. S.8: Off-label rate $\epsilon$ sensitivity (Figs. S.7 and S.8) | `epsilon_drug_sweep_experiment.py` |
+| Synthetic demo data generator (no confidential data needed) | `generate_synthetic_demo_data.py` |
 | Unit tests (BYM2 scaling, PC priors, interaction centering, exact likelihood equivalence) | `test_bym2_precompute.py`, `test_bym2_interaction.py` |
+
+## Quick demo with synthetic data (no confidential data required)
+
+Because the clinical cohort data are confidential, `generate_synthetic_demo_data.py`
+creates a self-contained synthetic polypharmacy cohort ($N=400$, $C=43$, $D=220$)
+with the exact same file layout and drug-indication structure so the entire
+real-data inference, diagnostics, and plotting pipeline can be run end-to-end:
+
+```bash
+# 1. Generate synthetic cohort in demo_data/
+python generate_synthetic_demo_data.py --out_dir demo_data
+
+# 2. Fit full Eq. (1)-(2) model via NUTS and print Tables 1, 2, 3, S.1, S.2, S.3
+python run_drug_model.py --data_dir demo_data --mode full \
+  --num_warmup 400 --pnum 400 --num_chains 2 --out_dir Res/demo_fit
+
+# 3. Run K=0 vs. K=5 held-out prescription comparison (Table S.4)
+python run_drug_model.py --data_dir demo_data --mode holdout \
+  --num_warmup 300 --pnum 300 --num_chains 2 --out_dir Res/demo_holdout
+
+# 4. Generate Figures S.4, S.5, and S.6 from the synthetic fit
+python regenerate_plots.py --data_dir demo_data \
+  --run Res/demo_fit --out_dir plots_demo
+```
 
 ## Reproducing the real-data analysis
 

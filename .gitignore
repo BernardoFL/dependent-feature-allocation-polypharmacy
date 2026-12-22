@@ -3,6 +3,8 @@ Data
 Res
 logs
 plots
+demo_data
+plots_demo
 BUNDLE_MANIFEST.json
 *.zip
 

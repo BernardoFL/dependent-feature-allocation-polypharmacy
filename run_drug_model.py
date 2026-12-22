@@ -85,15 +85,20 @@ INTER_REAL_SITES = ["eta_raw", "theta_raw"]
 INTER_POS_SITES = ["sd_inter"]
 
 
-def build_graphs(N, C):
-    patient_knn = load_patient_knn(lazy_load=True)
+def build_graphs(N, C, data_dir="Data"):
+    patient_knn = load_patient_knn(lazy_load=True, data_dir=data_dir)
     W_I = precompute.induce_subgraph(
         precompute.build_knn_graph(patient_knn["indices"], k=10), np.arange(0, N)
     )
-    condition_knn = load_condition_knn(lazy_load=True)
+    condition_knn = load_condition_knn(lazy_load=True, data_dir=data_dir)
     W_F = precompute.build_knn_graph(condition_knn["indices"], n=C, k=10)
-    graph_I = GraphData.from_precomputed(precompute.precompute_bym2_graph(W_I, name="patient_graph"))
-    graph_F = GraphData.from_precomputed(precompute.precompute_bym2_graph(W_F, name="condition_graph"))
+    bym2_cache = os.path.join(data_dir, "cached", "bym2")
+    graph_I = GraphData.from_precomputed(
+        precompute.precompute_bym2_graph(W_I, name="patient_graph", cache_dir=bym2_cache)
+    )
+    graph_F = GraphData.from_precomputed(
+        precompute.precompute_bym2_graph(W_F, name="condition_graph", cache_dir=bym2_cache)
+    )
     return graph_I, graph_F
 
 
@@ -345,16 +350,22 @@ def run_full_mode(args, Y_drugs, B, cond_names, graph_I, graph_F):
     np.save(os.path.join(out_dir, "P_mean.npy"), P_cond)
     np.save(os.path.join(out_dir, "P_drug_mean.npy"), P_drug)
 
-    Ao, ao_names = pseudo_truth()
+    Ao, ao_names = pseudo_truth(data_dir=args.data_dir)
     assert ao_names == cond_names
     table1 = confusion_table(P_cond, Ao)
     random_tab, n_elig = example_patients(P_cond, Ao, cond_names)
-    paper_tab, _ = example_patients(P_cond, Ao, cond_names, patients=PAPER_PATIENTS)
+    has_paper_pts = max(PAPER_PATIENTS) < P_cond.shape[0]
+    paper_tab = (
+        example_patients(P_cond, Ao, cond_names, patients=PAPER_PATIENTS)[0]
+        if has_paper_pts
+        else None
+    )
 
     table1.to_csv(os.path.join(out_dir, "table1_confusion.csv"))
     table2.to_csv(os.path.join(out_dir, "table2_scale_params.csv"), index=False)
     random_tab.to_csv(os.path.join(out_dir, "tableS1_random_patients.csv"), index=False)
-    paper_tab.to_csv(os.path.join(out_dir, "tableS1_paper_patients.csv"), index=False)
+    if paper_tab is not None:
+        paper_tab.to_csv(os.path.join(out_dir, "tableS1_paper_patients.csv"), index=False)
 
     print(f"\n=== FULL Eq. (1)-(2) FIT COMPLETE ({runtime_sec:.1f}s, divergences={n_div}) ===")
     print("\nTable 2: Scale and mixing parameters")
@@ -362,8 +373,9 @@ def run_full_mode(args, Y_drugs, B, cond_names, graph_I, graph_F):
     print("\nTable 1: Confusion matrix vs pseudo-truth A^o")
     print(table1.to_string(float_format="%.3f"))
     print(f"\nTable S.1 ({n_elig} patients with >=1 imputed category):")
-    print("  Paper patients:")
-    print(paper_tab.to_string(index=False))
+    if paper_tab is not None:
+        print("  Paper patients:")
+        print(paper_tab.to_string(index=False))
     print("  Random patients (seed 0):")
     print(random_tab.to_string(index=False))
 
@@ -474,13 +486,16 @@ def main():
     ap.add_argument("--out_dir", default=None, type=str)
     ap.add_argument("--output_suffix", default="eq2", type=str)
     ap.add_argument("--save_holdout_samples", action="store_true")
+    ap.add_argument("--data_dir", default="Data", type=str,
+                    help="Data directory with cached/visit1_drug_data.npz and k-NN files (default: Data).")
     ap.add_argument("--seed", default=42, type=int)
     args = ap.parse_args()
 
     numpyro.set_host_device_count(args.num_chains)
-    Y_drugs, B, _, cond_names = load_visit1_drug_data()
+    cache_path = os.path.join(args.data_dir, "cached", "visit1_drug_data.npz")
+    Y_drugs, B, _, cond_names = load_visit1_drug_data(cache_path=cache_path)
     verify_exact_likelihood_equivalence(Y_drugs, B, eps=args.eps)
-    graph_I, graph_F = build_graphs(Y_drugs.shape[0], B.shape[1])
+    graph_I, graph_F = build_graphs(Y_drugs.shape[0], B.shape[1], data_dir=args.data_dir)
 
     if args.mode == "full":
         run_full_mode(args, Y_drugs, B, cond_names, graph_I, graph_F)
